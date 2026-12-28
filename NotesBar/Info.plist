@@ -23,6 +23,6 @@
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Required to open notes in Obsidian</string>
+    <string>NotesBar needs permission to control Apple Notes so you can view, search, and create notes from the menu bar.</string>
 </dict>
 </plist> 

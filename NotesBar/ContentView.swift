@@ -257,14 +257,24 @@ struct ContentView: View {
                         .foregroundColor(.primary.opacity(0.7))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 32)
-                    Button("Open Privacy & Security Settings") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
-                            NSWorkspace.shared.open(url)
+                    HStack(spacing: 10) {
+                        Button("Open Privacy & Security Settings") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+                                NSWorkspace.shared.open(url)
+                            }
                         }
+                        .font(.system(size: 12))
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12)
+
+                        Button("Try Again") {
+                            AppleNotesManager.shared.clearCache()
+                            loadVaultContents()
+                        }
+                        .font(.system(size: 12))
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12)
                     }
-                    .font(.system(size: 12))
-                    .padding(.vertical, 6)
-                    .padding(.horizontal, 12)
                     Spacer()
                 }
             } else {
@@ -289,34 +299,21 @@ struct ContentView: View {
         .frame(width: 400, height: 600)
         .onAppear {
             loadVaultContents()
-
-            NotificationCenter.default.addObserver(
-                forName: NSNotification.Name("RefreshVaultFiles"),
-                object: nil,
-                queue: .main
-            ) { _ in
-                loadVaultContents()
-            }
-
-            NotificationCenter.default.addObserver(
-                forName: .appleNotesPermissionDenied,
-                object: nil,
-                queue: .main
-            ) { notification in
-                let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "NotesBar"
-                let detail = notification.object as? String ?? ""
-                appleNotesError = "\(appName) doesn't have permission to control Apple Notes.\n\nGrant permission in System Settings > Privacy & Security > Automation.\n\n\(detail)"
-                isLoading = false
-            }
-
-            NotificationCenter.default.addObserver(
-                forName: .appleNotesFetchFailed,
-                object: nil,
-                queue: .main
-            ) { notification in
-                appleNotesError = notification.object as? String ?? "Failed to load Apple Notes. Check permissions."
-                isLoading = false
-            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("RefreshVaultFiles"))) { _ in
+            loadVaultContents()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .appleNotesPermissionDenied)) { notification in
+            let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+                ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
+                ?? "NotesBar"
+            let detail = notification.object as? String ?? ""
+            appleNotesError = "\(appName) doesn't have permission to control Apple Notes.\n\nGrant permission in System Settings > Privacy & Security > Automation.\n\n\(detail)"
+            isLoading = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .appleNotesFetchFailed)) { notification in
+            appleNotesError = notification.object as? String ?? "Failed to load Apple Notes. Check permissions."
+            isLoading = false
         }
     }
     
@@ -397,6 +394,9 @@ struct ContentView: View {
                 // Ensure we haven't switched away from Apple Notes before the fetch completes
                 guard self.vaultViewModel.currentVault?.id == vault.id else { return }
                 self.vaultFiles = notes
+                if notes.isEmpty, let err = AppleNotesManager.shared.lastError {
+                    self.appleNotesError = err
+                }
                 self.isLoading = false
             }
             return

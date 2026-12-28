@@ -1,18 +1,71 @@
 import Foundation
 import AppKit
+import ApplicationServices
 
 class AppleNotesManager {
     static let shared = AppleNotesManager()
-    
+
+    private static let notesBundleIdentifier = "com.apple.Notes"
+    private static let permissionErrorNumbers: Set<Int> = [-1743, -1744, -1750]
+
     private var cachedNotes: [NoteFile]? = nil
     private var isFetching = false
     private var pendingCompletions: [([NoteFile]) -> Void] = []
-    
+    private(set) var lastError: String? = nil
+
+    func clearCache() {
+        cachedNotes = nil
+        lastError = nil
+    }
+
     func preloadCache() {
         guard cachedNotes == nil, !isFetching else { return }
         fetchNotes { _ in }
     }
-    
+
+    private func ensureNotesRunning(completion: @escaping () -> Void) {
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: Self.notesBundleIdentifier).isEmpty {
+            completion()
+            return
+        }
+
+        let notesURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.notesBundleIdentifier)
+            ?? URL(fileURLWithPath: "/System/Applications/Notes.app")
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        NSWorkspace.shared.openApplication(at: notesURL, configuration: config) { _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                completion()
+            }
+        }
+    }
+
+    /// Checks and, if undetermined, prompts the user for Automation permission to control Apple Notes.
+    /// Must be called off the main thread when `askUserIfNeeded` is true to avoid deadlocking TCC.
+    private func requestAutomationPermission() -> OSStatus {
+        let target = NSAppleEventDescriptor(bundleIdentifier: Self.notesBundleIdentifier)
+        return AEDeterminePermissionToAutomateTarget(
+            target.aeDesc,
+            typeWildCard,
+            typeWildCard,
+            true
+        )
+    }
+
+    private func notifyPermissionDenied(detail: String) {
+        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? "NotesBar"
+        let message = "\(appName) doesn't have permission to control Apple Notes.\n\nGrant permission in System Settings > Privacy & Security > Automation.\n\n\(detail)"
+        DispatchQueue.main.async {
+            self.lastError = message
+            NotificationCenter.default.post(
+                name: .appleNotesPermissionDenied,
+                object: detail
+            )
+        }
+    }
+
     func fetchNotes(completion: @escaping ([NoteFile]) -> Void) {
         // Immediately return cached notes if available for instant UI
         if let cached = cachedNotes, !cached.isEmpty {
@@ -20,31 +73,24 @@ class AppleNotesManager {
                 completion(cached)
             }
         }
-        
+
         pendingCompletions.append(completion)
-        
+
         // Prevent concurrent fetches
         guard !isFetching else { return }
         isFetching = true
-        
-        // Ensure Notes is running
-        if NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Notes").isEmpty {
-            NSWorkspace.shared.launchApplication("Notes")
-            // Give it a moment to start
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                self.performFetch { notes in
-                    self.finishFetching(with: notes)
-                }
-            }
-        } else {
-            performFetch { notes in
+
+        ensureNotesRunning {
+            self.performFetch { notes in
                 self.finishFetching(with: notes)
             }
         }
     }
-    
+
     private func finishFetching(with notes: [NoteFile]) {
-        self.cachedNotes = notes
+        if !notes.isEmpty || lastError == nil {
+            self.cachedNotes = notes
+        }
         self.isFetching = false
         let completions = self.pendingCompletions
         self.pendingCompletions.removeAll()
@@ -52,9 +98,18 @@ class AppleNotesManager {
             completion(notes)
         }
     }
-    
+
     private func runAppleScriptWithRetry(_ scriptSource: String, maxRetries: Int = 3, completion: @escaping (String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
+            let permissionStatus = self.requestAutomationPermission()
+            if permissionStatus == OSStatus(errAEEventNotPermitted) {
+                self.notifyPermissionDenied(detail: "Automation permission for Apple Notes was denied (-1743).")
+                DispatchQueue.main.async {
+                    completion(nil)
+                }
+                return
+            }
+
             var attempt = 0
             var finalOutput: String? = nil
             var lastErrorNumber: Int = 0
@@ -76,26 +131,24 @@ class AppleNotesManager {
                     print("AppleScript attempt \(attempt) failed: \(errorMessage) (\(errorNumber))")
 
                     // Permission / not-authorized errors — retrying will never help
-                    if errorNumber == -1743 || errorNumber == -1744 || errorNumber == -1750 {
-                        DispatchQueue.main.async {
-                            NotificationCenter.default.post(
-                                name: .appleNotesPermissionDenied,
-                                object: errorMessage
-                            )
-                        }
+                    if Self.permissionErrorNumbers.contains(errorNumber) {
+                        self.notifyPermissionDenied(detail: errorMessage)
                         break
                     }
 
                     if attempt < maxRetries {
                         if errorNumber == -600 || errorNumber == -10004 {
                             DispatchQueue.main.async {
-                                NSWorkspace.shared.launchApplication("Notes")
+                                self.ensureNotesRunning {}
                             }
                         }
                         Thread.sleep(forTimeInterval: 1.5)
                     }
                 } else {
                     finalOutput = descriptor.stringValue
+                    DispatchQueue.main.async {
+                        self.lastError = nil
+                    }
                     break
                 }
             }
@@ -103,10 +156,13 @@ class AppleNotesManager {
             // If all retries exhausted, notify about the failure
             // Skip if we already posted a permission-denied notification
             if finalOutput == nil && attempt == maxRetries
-                && lastErrorNumber != -1743 && lastErrorNumber != -1744 && lastErrorNumber != -1750 {
-                let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "NotesBar"
+                && !Self.permissionErrorNumbers.contains(lastErrorNumber) {
+                let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+                    ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
+                    ?? "NotesBar"
                 let message = "Make sure \(appName) has permission to control Notes in System Settings > Privacy & Security > Automation."
                 DispatchQueue.main.async {
+                    self.lastError = message
                     NotificationCenter.default.post(
                         name: .appleNotesFetchFailed,
                         object: message
@@ -213,22 +269,15 @@ class AppleNotesManager {
     }
     
     func openNoteInNotesApp(id: String) {
-        let scriptSource = "tell application \"Notes\" to show note id \"\(id)\""
-        guard let script = NSAppleScript(source: scriptSource) else { return }
-        var errorInfo: NSDictionary?
-        script.executeAndReturnError(&errorInfo)
-        if let errorInfo = errorInfo {
-            let errorNumber = errorInfo[NSAppleScript.errorNumber] as? Int ?? 0
-            let errorMessage = errorInfo[NSAppleScript.errorMessage] as? String ?? ""
-            print("openNoteInNotesApp AppleScript failed: \(errorMessage) (\(errorNumber))")
-            NotificationCenter.default.post(
-                name: .appleNotesPermissionDenied,
-                object: errorMessage
-            )
-        }
-        NSWorkspace.shared.launchApplication("Notes")
+        let scriptSource = """
+        tell application "Notes"
+            activate
+            show note id "\(id)"
+        end tell
+        """
+        executeInteractiveAppleScript(scriptSource, actionName: "openNoteInNotesApp")
     }
-    
+
     func createNewNote() {
         let scriptSource = """
         tell application "Notes"
@@ -237,17 +286,30 @@ class AppleNotesManager {
             show newNote
         end tell
         """
-        guard let script = NSAppleScript(source: scriptSource) else { return }
-        var errorInfo: NSDictionary?
-        script.executeAndReturnError(&errorInfo)
-        if let errorInfo = errorInfo {
-            let errorNumber = errorInfo[NSAppleScript.errorNumber] as? Int ?? 0
-            let errorMessage = errorInfo[NSAppleScript.errorMessage] as? String ?? ""
-            print("createNewNote AppleScript failed: \(errorMessage) (\(errorNumber))")
-            NotificationCenter.default.post(
-                name: .appleNotesPermissionDenied,
-                object: errorMessage
-            )
+        executeInteractiveAppleScript(scriptSource, actionName: "createNewNote")
+    }
+
+    private func executeInteractiveAppleScript(_ scriptSource: String, actionName: String) {
+        ensureNotesRunning {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let permissionStatus = self.requestAutomationPermission()
+                if permissionStatus == OSStatus(errAEEventNotPermitted) {
+                    self.notifyPermissionDenied(detail: "Automation permission for Apple Notes was denied (-1743).")
+                    return
+                }
+
+                guard let script = NSAppleScript(source: scriptSource) else { return }
+                var errorInfo: NSDictionary?
+                script.executeAndReturnError(&errorInfo)
+                if let errorInfo = errorInfo {
+                    let errorNumber = errorInfo[NSAppleScript.errorNumber] as? Int ?? 0
+                    let errorMessage = errorInfo[NSAppleScript.errorMessage] as? String ?? ""
+                    print("\(actionName) AppleScript failed: \(errorMessage) (\(errorNumber))")
+                    if Self.permissionErrorNumbers.contains(errorNumber) {
+                        self.notifyPermissionDenied(detail: errorMessage)
+                    }
+                }
+            }
         }
     }
 }
