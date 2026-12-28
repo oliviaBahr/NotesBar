@@ -1,0 +1,54 @@
+name: Build NotesBar
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+          xcodebuild -list -project NotesBar.xcodeproj
+
+      - name: Build NotesBar.app (Release, ad-hoc signed)
+        run: |
+          xcodebuild \
+            -project NotesBar.xcodeproj \
+            -scheme NotesBar \
+            -configuration Release \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            clean build
+
+      - name: Verify Info.plist and entitlements
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release/NotesBar.app"
+          test -d "$APP_PATH"
+          echo "=== Info.plist ==="
+          plutil -p "$APP_PATH/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSAppleEventsUsageDescription" "$APP_PATH/Contents/Info.plist"
+          echo "=== Code Signature & Entitlements ==="
+          codesign -dv --entitlements - "$APP_PATH" 2>&1
+
+      - name: Package NotesBar.app.zip
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent \
+            "build/DerivedData/Build/Products/Release/NotesBar.app" \
+            "dist/NotesBar.app.zip"
+
+      - name: Upload NotesBar.app.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NotesBar-app
+          path: dist/NotesBar.app.zip
+          retention-days: 14
